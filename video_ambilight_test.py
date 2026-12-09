@@ -1,0 +1,561 @@
+import os
+import sys
+import time
+
+import numpy as np
+from PySide6.QtCore import QEvent, QPointF, QPropertyAnimation, QRectF, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import (
+    QColor, QFont, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPixmap, QPolygonF,
+)
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtWidgets import (
+    QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
+    QPushButton, QSlider, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
+)
+
+from colors import _zone_averages, boost_saturation, smooth
+
+# Full loop around the window: left (bottom to top), top, right (top to bottom), bottom.
+# Match these to your physical strip. Keep the total at or below 255 for WARLS.
+LED_COUNTS = {"left": 24, "top": 48, "right": 24, "bottom": 48}
+NUM_LEDS = sum(LED_COUNTS.values())
+EDGE_FRACTION = 0.05      # ring thickness and video inset: 5% of each dimension
+SAMPLE_W, SAMPLE_H = 320, 180
+SAMPLE_INTERVAL = 0.05    # seconds between color updates (about 20 per second)
+SEEK_DEBOUNCE_MS = 120    # wait this long after the last skip before seeking
+CONTROLS_HIDE_MS = 5000   # controls fade out after 5 seconds with no input
+FADE_MS = 400
+SKIP_MS = 10000
+DOWNLOADS = os.path.expanduser("~/Downloads")
+VIDEO_FILTER = "Video files (*.mp4 *.mov *.m4v *.mkv *.avi *.webm)"
+
+STYLE = """
+QWidget { background: #0b0b0c; color: #e8e8e8; }
+QLabel { background: transparent; }
+QPushButton#primary {
+    background: #f2f2f2; color: #111; border: none; border-radius: 10px;
+    padding: 10px 24px; font-size: 15px; font-weight: 600;
+}
+QPushButton#primary:hover { background: #ffffff; }
+QLabel#title { font-size: 26px; font-weight: 600; }
+QLabel#subtitle { color: #8a8a8a; font-size: 14px; }
+QFrame#pill {
+    background: rgba(38, 38, 42, 215);
+    border: 1px solid rgba(255, 255, 255, 25);
+    border-radius: 12px;
+}
+QSlider { background: transparent; }
+QSlider::groove:horizontal { height: 4px; background: rgba(255, 255, 255, 70); border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #f2f2f2; border-radius: 2px; }
+QSlider::handle:horizontal {
+    background: #ffffff; width: 10px; height: 10px; margin: -3px 0; border-radius: 5px;
+}
+QToolButton#round { background: transparent; border: none; border-radius: 8px; }
+QToolButton#round:hover { background: rgba(255, 255, 255, 30); }
+QToolButton#round:pressed { background: rgba(255, 255, 255, 55); }
+QLabel#time { color: #bdbdbd; font-size: 11px; }
+"""
+
+
+def format_time(ms):
+    seconds = max(0, ms) // 1000
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def make_icon(kind, color="#f2f2f2"):
+    """Draw a crisp icon with QPainter, so it doesn't depend on emoji fonts."""
+    s = 96
+    pm = QPixmap(s, s)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+
+    def poly(points):
+        p.drawPolygon(QPolygonF([QPointF(x * s, y * s) for x, y in points]))
+
+    if kind == "play":
+        poly([(0.34, 0.24), (0.34, 0.76), (0.78, 0.5)])
+    elif kind == "pause":
+        p.drawRoundedRect(QRectF(0.30 * s, 0.24 * s, 0.14 * s, 0.52 * s), 3, 3)
+        p.drawRoundedRect(QRectF(0.56 * s, 0.24 * s, 0.14 * s, 0.52 * s), 3, 3)
+    elif kind == "forward":
+        poly([(0.10, 0.28), (0.10, 0.72), (0.46, 0.5)])
+        poly([(0.46, 0.28), (0.46, 0.72), (0.82, 0.5)])
+    elif kind == "back":
+        poly([(0.90, 0.28), (0.90, 0.72), (0.54, 0.5)])
+        poly([(0.54, 0.28), (0.54, 0.72), (0.18, 0.5)])
+    elif kind == "folder":
+        p.drawRoundedRect(QRectF(0.14 * s, 0.30 * s, 0.72 * s, 0.48 * s), 6, 6)
+        p.drawRoundedRect(QRectF(0.14 * s, 0.22 * s, 0.30 * s, 0.14 * s), 4, 4)
+    elif kind == "volume":
+        poly([(0.16, 0.40), (0.30, 0.40), (0.50, 0.24), (0.50, 0.76), (0.30, 0.60), (0.16, 0.60)])
+
+    if kind in ("back", "forward"):
+        font = QFont()
+        font.setPixelSize(int(0.20 * s))
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor(color))
+        p.drawText(QRectF(0, 0.72 * s, s, 0.24 * s), Qt.AlignHCenter | Qt.AlignTop, "10")
+
+    p.end()
+    return QIcon(pm)
+
+
+def led_colors_from_image(image):
+    """Return one (r, g, b) per LED, in the same loop order as ring_rects()."""
+    image = image.convertToFormat(QImage.Format.Format_BGR888)
+    w, h = image.width(), image.height()
+    bpl = image.bytesPerLine()
+    # constBits() gives a memoryview in newer PySide6; read exactly the bytes we need
+    buf = np.frombuffer(image.constBits(), dtype=np.uint8, count=bpl * h)
+    arr = buf.reshape(h, bpl)[:, : w * 3].reshape(h, w, 3).copy()
+
+    t = max(1, int(h * EDGE_FRACTION))
+    s = max(1, int(w * EDGE_FRACTION))
+    left = _zone_averages(arr[:, :s], LED_COUNTS["left"], axis=0)
+    top = _zone_averages(arr[:t, :], LED_COUNTS["top"], axis=1)
+    right = _zone_averages(arr[:, w - s:], LED_COUNTS["right"], axis=0)
+    bottom = _zone_averages(arr[h - t:, :], LED_COUNTS["bottom"], axis=1)
+
+    return left[::-1] + top + right + bottom[::-1]
+
+
+def fill_glow(painter, rect, color, side):
+    """Fill one LED segment: bright at the outer edge, fading toward the video."""
+    if side == "left":
+        grad = QLinearGradient(rect.left(), 0, rect.right(), 0)
+    elif side == "right":
+        grad = QLinearGradient(rect.right(), 0, rect.left(), 0)
+    elif side == "top":
+        grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
+    else:
+        grad = QLinearGradient(0, rect.bottom(), 0, rect.top())
+    strong = QColor(color)
+    strong.setAlpha(255)
+    soft = QColor(color)
+    soft.setAlpha(40)
+    grad.setColorAt(0, strong)
+    grad.setColorAt(1, soft)
+    painter.fillRect(rect, grad)
+
+
+class ControlPill(QFrame):
+    """IINA-style bar: volume and transport on top, time and seek bar underneath."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("pill")
+        self.setFixedWidth(560)
+
+        self.vol_icon = QLabel()
+        self.vol_icon.setPixmap(make_icon("volume").pixmap(16, 16))
+        self.volume = QSlider(Qt.Horizontal)
+        self.volume.setRange(0, 100)
+        self.volume.setValue(100)
+        self.volume.setFixedWidth(84)
+        self.volume.setFocusPolicy(Qt.NoFocus)
+
+        self.btn_back = self._round("back", "Back 10 seconds")
+        self.btn_fwd = self._round("forward", "Forward 10 seconds")
+        self.btn_play = self._round("pause", "Play / pause")
+        self.btn_play.setIconSize(self.btn_play.size() * 0.5)
+        self.btn_open = self._round("folder", "Open another video")
+
+        self.elapsed = QLabel("0:00")
+        self.elapsed.setObjectName("time")
+        self.total = QLabel("0:00")
+        self.total.setObjectName("time")
+        self.seek = QSlider(Qt.Horizontal)
+        self.seek.setRange(0, 0)
+        self.seek.setFocusPolicy(Qt.NoFocus)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addWidget(self.vol_icon)
+        top.addWidget(self.volume)
+        top.addStretch()
+        top.addWidget(self.btn_back)
+        top.addWidget(self.btn_play)
+        top.addWidget(self.btn_fwd)
+        top.addStretch()
+        top.addWidget(self.btn_open)
+
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(8)
+        bottom.addWidget(self.elapsed)
+        bottom.addWidget(self.seek, stretch=1)
+        bottom.addWidget(self.total)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(6)
+        layout.addLayout(top)
+        layout.addLayout(bottom)
+        self.adjustSize()
+
+    def _round(self, icon_kind, tip):
+        btn = QToolButton()
+        btn.setObjectName("round")
+        btn.setFixedSize(36, 36)
+        btn.setIconSize(btn.size() * 0.5)
+        btn.setIcon(make_icon(icon_kind))
+        btn.setToolTip(tip)
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setCursor(Qt.PointingHandCursor)
+        return btn
+
+
+class Player(QWidget):
+    """Full-window player: video inset 5%, LED ring at the window edge, auto-hiding bar."""
+
+    open_requested = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+        self.colors = [(0, 0, 0)] * NUM_LEDS
+        self.last_sample = 0.0
+        self.user_seeking = False
+        self.pending_seek = None
+        self.controls_visible = False
+
+        self.video = QVideoWidget(self)
+        self.video.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.audio.setVolume(1.0)
+        self.player.setAudioOutput(self.audio)
+        self.player.setVideoOutput(self.video)
+        self.player.videoSink().videoFrameChanged.connect(self.on_frame)
+        self.player.positionChanged.connect(self.on_position)
+        self.player.durationChanged.connect(self.on_duration)
+        self.player.playbackStateChanged.connect(self.on_state)
+
+        # Control bar, created after the video and raised so it always sits above it
+        self.pill = ControlPill(self)
+        self.pill.hide()
+        self.effect = QGraphicsOpacityEffect(self.pill)
+        self.effect.setOpacity(0.0)
+        self.pill.setGraphicsEffect(self.effect)
+        self.fade = QPropertyAnimation(self.effect, b"opacity", self)
+        self.fade.setDuration(FADE_MS)
+        self.fade.finished.connect(self._on_fade_finished)
+
+        self.pill.btn_play.clicked.connect(self.toggle_play)
+        self.pill.btn_back.clicked.connect(lambda: self.skip(-SKIP_MS))
+        self.pill.btn_fwd.clicked.connect(lambda: self.skip(SKIP_MS))
+        self.pill.btn_open.clicked.connect(self.open_requested.emit)
+        self.pill.volume.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
+        self.pill.seek.sliderPressed.connect(lambda: setattr(self, "user_seeking", True))
+        self.pill.seek.sliderMoved.connect(self.request_seek)
+        self.pill.seek.sliderReleased.connect(self.on_seek_released)
+
+        self.seek_timer = QTimer(self)
+        self.seek_timer.setSingleShot(True)
+        self.seek_timer.setInterval(SEEK_DEBOUNCE_MS)
+        self.seek_timer.timeout.connect(self.apply_seek)
+
+        self.hide_timer = QTimer(self)
+        self.hide_timer.setSingleShot(True)
+        self.hide_timer.setInterval(CONTROLS_HIDE_MS)
+        self.hide_timer.timeout.connect(self.hide_controls)
+
+        # Any mouse movement or key press in the app wakes the controls
+        QApplication.instance().installEventFilter(self)
+
+    # ---- playback ----
+    def is_playing(self):
+        return self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+
+    def open(self, path):
+        self.colors = [(0, 0, 0)] * NUM_LEDS
+        self.pending_seek = None
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.player.play()
+        self.show_controls()
+
+    def toggle_play(self):
+        if self.is_playing():
+            self.player.pause()
+        else:
+            self.player.play()
+        self.show_controls()
+
+    def skip(self, delta):
+        base = self.pending_seek if self.pending_seek is not None else self.player.position()
+        target = max(0, base + delta)
+        duration = self.player.duration()
+        if duration:
+            target = min(duration, target)
+        self.request_seek(target)
+        self.show_controls()
+
+    # ---- seeking (debounced to keep audio and video in sync) ----
+    def request_seek(self, ms):
+        self.pending_seek = ms
+        self._show_time(ms)
+        self.seek_timer.start()
+
+    def apply_seek(self):
+        self.seek_timer.stop()
+        if self.pending_seek is not None:
+            self.player.setPosition(self.pending_seek)
+            self.pending_seek = None
+
+    def on_seek_released(self):
+        self.user_seeking = False
+        self.request_seek(self.pill.seek.value())
+        self.apply_seek()
+
+    # ---- sync the UI with the player ----
+    def on_position(self, ms):
+        if not self.user_seeking and self.pending_seek is None:
+            self.pill.seek.blockSignals(True)
+            self.pill.seek.setValue(ms)
+            self.pill.seek.blockSignals(False)
+            self._show_time(ms)
+
+    def on_duration(self, ms):
+        self.pill.seek.setRange(0, ms)
+        self._show_time(self.player.position())
+
+    def on_state(self, state):
+        icon = "pause" if self.is_playing() else "play"
+        self.pill.btn_play.setIcon(make_icon(icon))
+        self.show_controls()
+
+    def _show_time(self, ms):
+        self.pill.elapsed.setText(format_time(ms))
+        self.pill.total.setText(format_time(self.player.duration()))
+
+    # ---- controls visibility: show on input, fade after 5 s of quiet ----
+    def show_controls(self):
+        self.hide_timer.start()  # every input restarts the 5-second countdown
+        self._place_pill()
+        if not self.controls_visible:
+            self.controls_visible = True
+            self.pill.show()
+            self.pill.raise_()
+            self._animate_to(1.0)
+
+    def hide_controls(self):
+        if self.controls_visible:
+            self.controls_visible = False
+            self._animate_to(0.0)
+
+    def _animate_to(self, target):
+        self.fade.stop()
+        self.fade.setStartValue(self.effect.opacity())
+        self.fade.setEndValue(target)
+        self.fade.start()
+
+    def _on_fade_finished(self):
+        if not self.controls_visible:
+            self.pill.hide()
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.MouseMove, QEvent.Type.KeyPress) and self.isVisible():
+            self.show_controls()
+        return super().eventFilter(obj, event)
+
+    # ---- LED colors ----
+    def on_frame(self, frame):
+        now = time.monotonic()
+        if now - self.last_sample < SAMPLE_INTERVAL:
+            return
+        self.last_sample = now
+
+        img = frame.toImage()
+        if img.isNull():
+            return
+        small = img.scaled(SAMPLE_W, SAMPLE_H, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+        raw = led_colors_from_image(small)
+        boosted = boost_saturation(raw, factor=1.6)
+        self.colors = smooth(self.colors, boosted, alpha=0.4)
+        self.update()
+
+    # ---- layout and painting ----
+    def _place_pill(self):
+        self.pill.adjustSize()
+        W, H = self.width(), self.height()
+        x = (W - self.pill.width()) // 2
+        y = H - self.pill.height() - int(H * 0.08)  # floats above the bottom, like IINA
+        self.pill.move(x, y)
+        self.pill.raise_()
+
+    def resizeEvent(self, event):
+        W, H = self.width(), self.height()
+        mx, my = int(W * EDGE_FRACTION), int(H * EDGE_FRACTION)
+        self.video.setGeometry(mx, my, W - 2 * mx, H - 2 * my)
+        self._place_pill()
+        super().resizeEvent(event)
+
+    def ring_rects(self):
+        """(rect, side) for each LED, in the same order as the colors."""
+        W, H = self.width(), self.height()
+        mx, my = W * EDGE_FRACTION, H * EDGE_FRACTION
+        nl, nt, nr, nb = (LED_COUNTS[k] for k in ("left", "top", "right", "bottom"))
+        rects = []
+        for k in range(nl):
+            rects.append((QRectF(0, H * (1 - (k + 1) / nl), mx, H / nl), "left"))
+        for k in range(nt):
+            rects.append((QRectF(W * k / nt, 0, W / nt, my), "top"))
+        for k in range(nr):
+            rects.append((QRectF(W - mx, H * k / nr, mx, H / nr), "right"))
+        for k in range(nb):
+            rects.append((QRectF(W * (1 - (k + 1) / nb), H - my, W / nb, my), "bottom"))
+        return rects
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(0, 0, 0))
+        for (rect, side), (r, g, b) in zip(self.ring_rects(), self.colors):
+            fill_glow(p, rect, QColor(r, g, b), side)
+        p.end()
+
+    # ---- input ----
+    def mouseDoubleClickEvent(self, event):
+        self.window().toggle_fullscreen()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                self.window().open_path(url.toLocalFile())
+                return
+
+
+class DropScreen(QWidget):
+    """The start screen shown before any video is chosen."""
+
+    choose_clicked = Signal()
+
+    def __init__(self):
+        super().__init__()
+        title = QLabel("Drop a video here")
+        title.setObjectName("title")
+        title.setAlignment(Qt.AlignCenter)
+        subtitle = QLabel("Or choose one below. You can also paste a file with ⌘V.")
+        subtitle.setObjectName("subtitle")
+        subtitle.setAlignment(Qt.AlignCenter)
+        button = QPushButton("Choose video")
+        button.setObjectName("primary")
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(self.choose_clicked.emit)
+
+        layout = QVBoxLayout(self)
+        layout.addStretch()
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+        layout.addSpacing(18)
+        layout.addWidget(button, alignment=Qt.AlignCenter)
+        layout.addStretch()
+
+
+class AmbilightVideoApp(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Ambilight")
+        self.resize(1200, 760)
+        self.setStyleSheet(STYLE)
+        self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+        self.player = Player()
+        self.drop = DropScreen()
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.drop)
+        self.stack.addWidget(self.player)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.stack)
+
+        self.drop.choose_clicked.connect(self.open_dialog)
+        self.player.open_requested.connect(self.open_dialog)
+
+    def open_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a video", DOWNLOADS, VIDEO_FILTER)
+        if path:
+            self.open_path(path)
+
+    def open_path(self, path):
+        self.player.open(path)
+        self.stack.setCurrentWidget(self.player)
+        self.setWindowTitle(os.path.basename(path))
+        self.setFocus()
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def paste_from_clipboard(self):
+        mime = QApplication.clipboard().mimeData()
+        for url in mime.urls():
+            if url.isLocalFile():
+                self.open_path(url.toLocalFile())
+                return
+        if mime.hasText() and os.path.isfile(mime.text().strip()):
+            self.open_path(mime.text().strip())
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                self.open_path(url.toLocalFile())
+                return
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        on_player = self.stack.currentWidget() is self.player
+        if event.matches(QKeySequence.StandardKey.Paste):
+            self.paste_from_clipboard()
+            return
+        if key == Qt.Key_O:
+            self.open_dialog()
+            return
+        if key == Qt.Key_F:
+            self.toggle_fullscreen()
+            return
+        if key == Qt.Key_Escape and self.isFullScreen():
+            self.showNormal()
+            return
+        if on_player:
+            if key == Qt.Key_Space:
+                self.player.toggle_play()
+                return
+            if key == Qt.Key_Left:
+                self.player.skip(-SKIP_MS)
+                return
+            if key == Qt.Key_Right:
+                self.player.skip(SKIP_MS)
+                return
+        super().keyPressEvent(event)
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = AmbilightVideoApp()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
