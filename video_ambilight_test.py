@@ -188,18 +188,17 @@ def fill_glow(painter, rect, color, side):
 
 class ControlPill(QFrame):
     """
-    Floating glass control bar. It's its own frameless window so macOS doesn't
-    draw the video layer over it. The glass look is painted by hand: a translucent
-    body, a bright sheen across the top, and a faint rim.
+    Floating glass control bar. It's a tool window owned by the player, so it stays
+    above the player's window and moves with it, but it hides when you switch to
+    another app. The glass look is painted by hand.
     """
 
-    def __init__(self):
+    def __init__(self, parent):
         super().__init__(
-            None,
-            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus,
+            parent,
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus,
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WA_MacAlwaysShowToolWindow, True)
         self.setObjectName("pill")
         self.setFixedWidth(540)
 
@@ -340,8 +339,8 @@ class Player(QWidget):
         self.player.durationChanged.connect(self.on_duration)
         self.player.playbackStateChanged.connect(self.on_state)
 
-        # Floating control bar. Fades by animating the window's opacity.
-        self.pill = ControlPill()
+        # Floating control bar, owned by this player. Fades by animating its opacity.
+        self.pill = ControlPill(self)
         self.pill.setWindowOpacity(0.0)
         self.pill.hide()
         self.fade = QPropertyAnimation(self.pill, b"windowOpacity", self)
