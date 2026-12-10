@@ -27,6 +27,8 @@ from led_config import (
 from wled import WLEDClient
 
 SEEK_DEBOUNCE_MS = 120    # wait this long after the last skip before seeking
+SEEK_SETTLE_MS = 400      # fallback: resume playback this long after a seek if no position arrives
+SEEK_TOLERANCE_MS = 500   # position counts as "arrived" when it's this close to the target
 CONTROLS_HIDE_MS = 3000   # controls fade out after 3 seconds with no input
 CURSOR_POLL_MS = 100      # how often we check whether the mouse moved
 FADE_MS = 300
@@ -340,6 +342,8 @@ class Player(QWidget):
         self.last_sample = 0.0
         self.user_seeking = False
         self.pending_seek = None
+        self.seek_target = None
+        self.resume_after_seek = False
         self.controls_visible = False
 
         # LED output: off until the LED button is turned on in the control bar
@@ -384,6 +388,12 @@ class Player(QWidget):
         self.seek_timer.setSingleShot(True)
         self.seek_timer.setInterval(SEEK_DEBOUNCE_MS)
         self.seek_timer.timeout.connect(self.apply_seek)
+
+        # Fallback so playback always resumes after a seek, even if no position update arrives
+        self.settle_timer = QTimer(self)
+        self.settle_timer.setSingleShot(True)
+        self.settle_timer.setInterval(SEEK_SETTLE_MS)
+        self.settle_timer.timeout.connect(self._resume_after_seek)
 
         self.hide_timer = QTimer(self)
         self.hide_timer.setSingleShot(True)
@@ -437,11 +447,13 @@ class Player(QWidget):
     def open(self, path):
         self.colors = [(0, 0, 0)] * NUM_LEDS
         self.pending_seek = None
+        self._cancel_resume()
         self.player.setSource(QUrl.fromLocalFile(path))
         self.player.play()
         self.show_controls()
 
     def toggle_play(self):
+        self._cancel_resume()  # a manual play/pause overrides any seek in progress
         if self.is_playing():
             self.player.pause()
         else:
@@ -449,7 +461,8 @@ class Player(QWidget):
         self.show_controls()
 
     def skip(self, delta):
-        # Keyboard and mouse skips both come through here, so they share one seek path
+        # Arrow keys, the bar buttons and the slider all come through here or through
+        # request_seek, so every seek goes through one path (apply_seek below)
         base = self.pending_seek if self.pending_seek is not None else self.player.position()
         target = max(0, base + delta)
         duration = self.player.duration()
@@ -458,17 +471,36 @@ class Player(QWidget):
         self.request_seek(target)
         self.show_controls()
 
-    # ---- seeking (debounced to keep audio and video in sync) ----
+    # ---- seeking: pause, move, resume once the position has arrived ----
     def request_seek(self, ms):
         self.pending_seek = ms
         self._show_time(ms)
-        self.seek_timer.start()
+        self.seek_timer.start()  # each new request restarts the countdown
 
     def apply_seek(self):
         self.seek_timer.stop()
-        if self.pending_seek is not None:
-            self.player.setPosition(self.pending_seek)
-            self.pending_seek = None
+        if self.pending_seek is None:
+            return
+        target = self.pending_seek
+        self.pending_seek = None
+        self.seek_target = target
+
+        # Pause first so audio and video stop together, then jump
+        if self.is_playing() or self.resume_after_seek:
+            self.player.pause()
+            self.resume_after_seek = True
+            self.settle_timer.start()  # fallback: resume even if no position update arrives
+        self.player.setPosition(target)
+
+    def _resume_after_seek(self):
+        self.settle_timer.stop()
+        if self.resume_after_seek:
+            self.resume_after_seek = False
+            self.player.play()
+
+    def _cancel_resume(self):
+        self.settle_timer.stop()
+        self.resume_after_seek = False
 
     def on_seek_released(self):
         self.user_seeking = False
@@ -477,6 +509,11 @@ class Player(QWidget):
 
     # ---- sync the UI with the player ----
     def on_position(self, ms):
+        # The first position update near the target means the seek has landed
+        if self.resume_after_seek and self.seek_target is not None:
+            if abs(ms - self.seek_target) <= SEEK_TOLERANCE_MS:
+                self._resume_after_seek()
+
         if not self.user_seeking and self.pending_seek is None:
             self.pill.seek.blockSignals(True)
             self.pill.seek.setValue(ms)
