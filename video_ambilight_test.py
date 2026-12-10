@@ -31,6 +31,8 @@ CONTROLS_HIDE_MS = 3000   # controls fade out after 3 seconds with no input
 CURSOR_POLL_MS = 100      # how often we check whether the mouse moved
 FADE_MS = 300
 SKIP_MS = 10000
+VOLUME_STEP = 5           # up/down arrows change volume by this much
+VOLUME_TOAST_MS = 1500    # how long the volume label stays on screen
 PILL_RADIUS = 22          # corner radius of the glass bar
 SMOOTH_FAST = 0.6         # responsiveness on scene cuts
 SMOOTH_SLOW = 0.25        # steadiness during still scenes
@@ -66,6 +68,11 @@ QToolButton#led {
 QToolButton#led:hover { background: rgba(255, 255, 255, 28); }
 QToolButton#led:checked { background: rgba(255, 255, 255, 220); color: #111; border: none; }
 QLabel#time { color: rgba(255, 255, 255, 190); font-size: 11px; background: transparent; }
+QLabel#toast {
+    color: #ffffff; font-size: 13px; font-weight: 600;
+    background: rgba(40, 40, 44, 190); border: 1px solid rgba(255, 255, 255, 30);
+    border-radius: 10px; padding: 6px 12px;
+}
 """
 
 
@@ -105,14 +112,6 @@ def make_icon(kind, color="#f5f5f5"):
         p.drawRoundedRect(QRectF(0.14 * s, 0.22 * s, 0.30 * s, 0.14 * s), 4, 4)
     elif kind == "volume":
         poly([(0.16, 0.40), (0.30, 0.40), (0.50, 0.24), (0.50, 0.76), (0.30, 0.60), (0.16, 0.60)])
-
-    if kind in ("back", "forward"):
-        font = QFont()
-        font.setPixelSize(int(0.20 * s))
-        font.setBold(True)
-        p.setFont(font)
-        p.setPen(QColor(color))
-        p.drawText(QRectF(0, 0.72 * s, s, 0.24 * s), Qt.AlignHCenter | Qt.AlignTop, "10")
 
     p.end()
     return QIcon(pm)
@@ -307,6 +306,27 @@ class ControlPill(QFrame):
         p.end()
 
 
+class VolumeToast(QLabel):
+    """Small glass label in the top-left that shows the volume level briefly."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("toast")
+        self.hide()
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(VOLUME_TOAST_MS)
+        self.timer.timeout.connect(self.hide)
+
+    def show_level(self, level):
+        self.setText(f"Vol {level}")
+        self.adjustSize()
+        self.move(16, 16)
+        self.show()
+        self.raise_()
+        self.timer.start()
+
+
 class Player(QWidget):
     """Full-window player: video inset 5%, LED ring at the window edge, floating bar."""
 
@@ -347,12 +367,15 @@ class Player(QWidget):
         self.fade.setDuration(FADE_MS)
         self.fade.finished.connect(self._on_fade_finished)
 
+        # Small volume label in the top-left, shown when the volume changes
+        self.toast = VolumeToast(self)
+
         self.pill.btn_play.clicked.connect(self.toggle_play)
         self.pill.btn_back.clicked.connect(lambda: self.skip(-SKIP_MS))
         self.pill.btn_fwd.clicked.connect(lambda: self.skip(SKIP_MS))
         self.pill.btn_open.clicked.connect(self.open_requested.emit)
         self.pill.btn_led.toggled.connect(self.set_led_enabled)
-        self.pill.volume.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
+        self.pill.volume.valueChanged.connect(self.set_volume)
         self.pill.seek.sliderPressed.connect(lambda: setattr(self, "user_seeking", True))
         self.pill.seek.sliderMoved.connect(self.request_seek)
         self.pill.seek.sliderReleased.connect(self.on_seek_released)
@@ -377,6 +400,19 @@ class Player(QWidget):
 
         # Key presses anywhere in the app also wake the bar
         QApplication.instance().installEventFilter(self)
+
+    # ---- volume ----
+    def set_volume(self, level):
+        self.audio.setVolume(level / 100)
+        self.pill.volume.blockSignals(True)
+        self.pill.volume.setValue(level)
+        self.pill.volume.blockSignals(False)
+        self.toast.show_level(level)
+
+    def change_volume(self, delta):
+        level = max(0, min(100, self.pill.volume.value() + delta))
+        self.set_volume(level)
+        self.show_controls()
 
     # ---- LED output ----
     def set_led_enabled(self, on):
@@ -685,6 +721,12 @@ class AmbilightVideoApp(QWidget):
                 return
             if key == Qt.Key_Right:
                 self.player.skip(SKIP_MS)
+                return
+            if key == Qt.Key_Up:
+                self.player.change_volume(VOLUME_STEP)
+                return
+            if key == Qt.Key_Down:
+                self.player.change_volume(-VOLUME_STEP)
                 return
         super().keyPressEvent(event)
 
