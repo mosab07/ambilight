@@ -14,7 +14,9 @@ from PySide6.QtWidgets import (
     QPushButton, QSlider, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
-from colors import _zone_averages, boost_saturation, smooth
+from colors import (
+    _zone_averages, _zone_highlights, boost_saturation, find_content_bounds, gamma_lift, smooth,
+)
 from led_config import (
     EDGE_FRACTION, LED_COUNTS, NUM_LEDS, SAMPLE_H, SAMPLE_INTERVAL, SAMPLE_W,
 )
@@ -23,6 +25,10 @@ SEEK_DEBOUNCE_MS = 120    # wait this long after the last skip before seeking
 CONTROLS_HIDE_MS = 5000   # controls fade out after 5 seconds with no input
 FADE_MS = 400
 SKIP_MS = 10000
+SMOOTH_FAST = 0.6         # responsiveness on scene cuts
+SMOOTH_SLOW = 0.25        # steadiness during still scenes
+SCENE_CUT_THRESHOLD = 40  # average channel change that counts as a cut
+HIGHLIGHT_WEIGHT = 0.4    # how much the bright-pixel sample counts vs the average
 DOWNLOADS = os.path.expanduser("~/Downloads")
 VIDEO_FILTER = "Video files (*.mp4 *.mov *.m4v *.mkv *.avi *.webm)"
 
@@ -103,6 +109,19 @@ def make_icon(kind, color="#f2f2f2"):
     return QIcon(pm)
 
 
+def mix_samples(average, highlight):
+    """Blend the average color with the bright-pixel color for one LED."""
+    keep = 1 - HIGHLIGHT_WEIGHT
+    return tuple(int(keep * a + HIGHLIGHT_WEIGHT * h) for a, h in zip(average, highlight))
+
+
+def edge_zones(region, num_zones, axis):
+    """Average and highlight samples for one side, blended per LED."""
+    avg = _zone_averages(region, num_zones, axis)
+    hi = _zone_highlights(region, num_zones, axis)
+    return [mix_samples(a, h) for a, h in zip(avg, hi)]
+
+
 def led_colors_from_image(image):
     """Return one (r, g, b) per LED, in the same loop order as ring_rects()."""
     image = image.convertToFormat(QImage.Format.Format_BGR888)
@@ -112,14 +131,31 @@ def led_colors_from_image(image):
     buf = np.frombuffer(image.constBits(), dtype=np.uint8, count=bpl * h)
     arr = buf.reshape(h, bpl)[:, : w * 3].reshape(h, w, 3).copy()
 
+    # Ignore letterbox and pillarbox black bars so they don't dim the ring
+    top, bottom, left, right = find_content_bounds(arr)
+    arr = arr[top:bottom, left:right]
+    h, w = arr.shape[:2]
+
     t = max(1, int(h * EDGE_FRACTION))
     s = max(1, int(w * EDGE_FRACTION))
-    left = _zone_averages(arr[:, :s], LED_COUNTS["left"], axis=0)
-    top = _zone_averages(arr[:t, :], LED_COUNTS["top"], axis=1)
-    right = _zone_averages(arr[:, w - s:], LED_COUNTS["right"], axis=0)
-    bottom = _zone_averages(arr[h - t:, :], LED_COUNTS["bottom"], axis=1)
+    left_c = edge_zones(arr[:, :s], LED_COUNTS["left"], axis=0)
+    top_c = edge_zones(arr[:t, :], LED_COUNTS["top"], axis=1)
+    right_c = edge_zones(arr[:, w - s:], LED_COUNTS["right"], axis=0)
+    bottom_c = edge_zones(arr[h - t:, :], LED_COUNTS["bottom"], axis=1)
 
-    return left[::-1] + top + right + bottom[::-1]
+    colors = left_c[::-1] + top_c + right_c + bottom_c[::-1]
+    colors = boost_saturation(colors, factor=1.6)
+    return gamma_lift(colors)
+
+
+def adaptive_alpha(previous, current):
+    """Fast blending when the scene changes sharply, slow blending when it's steady."""
+    if not previous or not current:
+        return SMOOTH_FAST
+    prev = np.array(previous, dtype=np.float32)
+    cur = np.array(current, dtype=np.float32)
+    change = np.abs(cur - prev).mean()
+    return SMOOTH_FAST if change > SCENE_CUT_THRESHOLD else SMOOTH_SLOW
 
 
 def fill_glow(painter, rect, color, side):
@@ -287,6 +323,7 @@ class Player(QWidget):
         self.show_controls()
 
     def skip(self, delta):
+        # Keyboard and mouse skips both come through here, so they share one seek path
         base = self.pending_seek if self.pending_seek is not None else self.player.position()
         target = max(0, base + delta)
         duration = self.player.duration()
@@ -299,7 +336,7 @@ class Player(QWidget):
     def request_seek(self, ms):
         self.pending_seek = ms
         self._show_time(ms)
-        self.seek_timer.start()
+        self.seek_timer.start()  # each new request restarts the countdown
 
     def apply_seek(self):
         self.seek_timer.stop()
@@ -375,8 +412,8 @@ class Player(QWidget):
             return
         small = img.scaled(SAMPLE_W, SAMPLE_H, Qt.IgnoreAspectRatio, Qt.FastTransformation)
         raw = led_colors_from_image(small)
-        boosted = boost_saturation(raw, factor=1.6)
-        self.colors = smooth(self.colors, boosted, alpha=0.4)
+        alpha = adaptive_alpha(self.colors, raw)
+        self.colors = smooth(self.colors, raw, alpha=alpha)
         self.update()
 
     # ---- layout and painting ----
