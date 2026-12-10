@@ -21,8 +21,10 @@ from colors import (
     _zone_averages, _zone_highlights, boost_saturation, find_content_bounds, gamma_lift, smooth,
 )
 from led_config import (
-    EDGE_FRACTION, LED_COUNTS, NUM_LEDS, SAMPLE_H, SAMPLE_INTERVAL, SAMPLE_W,
+    COLOR_ORDER, DEVICE_IP, EDGE_FRACTION, LED_COUNTS, NUM_LEDS, SAMPLE_H, SAMPLE_INTERVAL,
+    SAMPLE_W,
 )
+from wled import WLEDClient
 
 SEEK_DEBOUNCE_MS = 120    # wait this long after the last skip before seeking
 CONTROLS_HIDE_MS = 3000   # controls fade out after 3 seconds with no input
@@ -57,6 +59,12 @@ QSlider::handle:horizontal {
 QToolButton#round { background: transparent; border: none; border-radius: 10px; }
 QToolButton#round:hover { background: rgba(255, 255, 255, 28); }
 QToolButton#round:pressed { background: rgba(255, 255, 255, 50); }
+QToolButton#led {
+    background: transparent; border: 1px solid rgba(255, 255, 255, 60); border-radius: 8px;
+    color: rgba(255, 255, 255, 200); font-size: 10px; font-weight: 600; padding: 2px 6px;
+}
+QToolButton#led:hover { background: rgba(255, 255, 255, 28); }
+QToolButton#led:checked { background: rgba(255, 255, 255, 220); color: #111; border: none; }
 QLabel#time { color: rgba(255, 255, 255, 190); font-size: 11px; background: transparent; }
 """
 
@@ -210,6 +218,14 @@ class ControlPill(QFrame):
         self.btn_play.setIconSize(self.btn_play.size() * 0.5)
         self.btn_open = self._round("folder", "Open another video")
 
+        self.btn_led = QToolButton()
+        self.btn_led.setObjectName("led")
+        self.btn_led.setText("LED")
+        self.btn_led.setCheckable(True)
+        self.btn_led.setToolTip("Send colors to the LED device")
+        self.btn_led.setFocusPolicy(Qt.NoFocus)
+        self.btn_led.setCursor(Qt.PointingHandCursor)
+
         self.elapsed = QLabel("0:00")
         self.elapsed.setObjectName("time")
         self.total = QLabel("0:00")
@@ -227,6 +243,7 @@ class ControlPill(QFrame):
         top.addWidget(self.btn_play)
         top.addWidget(self.btn_fwd)
         top.addStretch()
+        top.addWidget(self.btn_led)
         top.addWidget(self.btn_open)
 
         bottom = QHBoxLayout()
@@ -306,6 +323,10 @@ class Player(QWidget):
         self.pending_seek = None
         self.controls_visible = False
 
+        # LED output: off until the LED button is turned on in the control bar
+        self.led_client = WLEDClient(DEVICE_IP, NUM_LEDS, COLOR_ORDER)
+        self.led_enabled = False
+
         self.video = QVideoWidget(self)
         self.video.setAttribute(Qt.WA_TransparentForMouseEvents)
 
@@ -331,6 +352,7 @@ class Player(QWidget):
         self.pill.btn_back.clicked.connect(lambda: self.skip(-SKIP_MS))
         self.pill.btn_fwd.clicked.connect(lambda: self.skip(SKIP_MS))
         self.pill.btn_open.clicked.connect(self.open_requested.emit)
+        self.pill.btn_led.toggled.connect(self.set_led_enabled)
         self.pill.volume.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
         self.pill.seek.sliderPressed.connect(lambda: setattr(self, "user_seeking", True))
         self.pill.seek.sliderMoved.connect(self.request_seek)
@@ -356,6 +378,22 @@ class Player(QWidget):
 
         # Key presses anywhere in the app also wake the bar
         QApplication.instance().installEventFilter(self)
+
+    # ---- LED output ----
+    def set_led_enabled(self, on):
+        self.led_enabled = on
+        if not on:
+            self.send_led([(0, 0, 0)] * NUM_LEDS)  # turn the strip off
+
+    def send_led(self, colors):
+        try:
+            self.led_client.send(colors)
+        except OSError:
+            pass  # a bad or unreachable IP shouldn't stop playback
+
+    def shutdown_led(self):
+        if self.led_enabled:
+            self.send_led([(0, 0, 0)] * NUM_LEDS)
 
     # ---- playback ----
     def is_playing(self):
@@ -481,6 +519,8 @@ class Player(QWidget):
         alpha = adaptive_alpha(self.colors, raw)
         self.colors = smooth(self.colors, raw, alpha=alpha)
         self.update()
+        if self.led_enabled:
+            self.send_led(self.colors)
 
     # ---- layout and painting ----
     def _place_pill(self):
@@ -650,7 +690,8 @@ class AmbilightVideoApp(QWidget):
         super().keyPressEvent(event)
 
     def closeEvent(self, event):
-        self.player.pill.close()  # the bar is its own window, so close it too
+        self.player.shutdown_led()  # turn the strip off before quitting
+        self.player.pill.close()    # the bar is its own window, so close it too
         super().closeEvent(event)
 
 
