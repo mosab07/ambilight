@@ -3,14 +3,17 @@ import sys
 import time
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPointF, QPropertyAnimation, QRectF, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import (
+    QEvent, QPoint, QPointF, QPropertyAnimation, QRectF, QTimer, QUrl, Qt, Signal,
+)
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPixmap, QPolygonF,
+    QColor, QCursor, QFont, QIcon, QImage, QKeySequence, QLinearGradient, QPainter,
+    QPainterPath, QPen, QPixmap, QPolygonF,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QPushButton, QSlider, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -22,9 +25,11 @@ from led_config import (
 )
 
 SEEK_DEBOUNCE_MS = 120    # wait this long after the last skip before seeking
-CONTROLS_HIDE_MS = 5000   # controls fade out after 5 seconds with no input
-FADE_MS = 400
+CONTROLS_HIDE_MS = 3000   # controls fade out after 3 seconds with no input
+CURSOR_POLL_MS = 100      # how often we check whether the mouse moved
+FADE_MS = 300
 SKIP_MS = 10000
+PILL_RADIUS = 22          # corner radius of the glass bar
 SMOOTH_FAST = 0.6         # responsiveness on scene cuts
 SMOOTH_SLOW = 0.25        # steadiness during still scenes
 SCENE_CUT_THRESHOLD = 40  # average channel change that counts as a cut
@@ -42,21 +47,17 @@ QPushButton#primary {
 QPushButton#primary:hover { background: #ffffff; }
 QLabel#title { font-size: 26px; font-weight: 600; }
 QLabel#subtitle { color: #8a8a8a; font-size: 14px; }
-QFrame#pill {
-    background: rgba(38, 38, 42, 215);
-    border: 1px solid rgba(255, 255, 255, 25);
-    border-radius: 12px;
-}
+QFrame#pill { background: transparent; border: none; }
 QSlider { background: transparent; }
-QSlider::groove:horizontal { height: 4px; background: rgba(255, 255, 255, 70); border-radius: 2px; }
-QSlider::sub-page:horizontal { background: #f2f2f2; border-radius: 2px; }
+QSlider::groove:horizontal { height: 4px; background: rgba(255, 255, 255, 60); border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #ffffff; border-radius: 2px; }
 QSlider::handle:horizontal {
     background: #ffffff; width: 10px; height: 10px; margin: -3px 0; border-radius: 5px;
 }
-QToolButton#round { background: transparent; border: none; border-radius: 8px; }
-QToolButton#round:hover { background: rgba(255, 255, 255, 30); }
-QToolButton#round:pressed { background: rgba(255, 255, 255, 55); }
-QLabel#time { color: #bdbdbd; font-size: 11px; }
+QToolButton#round { background: transparent; border: none; border-radius: 10px; }
+QToolButton#round:hover { background: rgba(255, 255, 255, 28); }
+QToolButton#round:pressed { background: rgba(255, 255, 255, 50); }
+QLabel#time { color: rgba(255, 255, 255, 190); font-size: 11px; background: transparent; }
 """
 
 
@@ -67,7 +68,7 @@ def format_time(ms):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def make_icon(kind, color="#f2f2f2"):
+def make_icon(kind, color="#f5f5f5"):
     """Draw a crisp icon with QPainter, so it doesn't depend on emoji fonts."""
     s = 96
     pm = QPixmap(s, s)
@@ -178,24 +179,34 @@ def fill_glow(painter, rect, color, side):
 
 
 class ControlPill(QFrame):
-    """IINA-style bar: volume and transport on top, time and seek bar underneath."""
+    """
+    Floating glass control bar. It's its own frameless window so macOS doesn't
+    draw the video layer over it. The glass look is painted by hand: a translucent
+    body, a bright sheen across the top, and a faint rim.
+    """
 
-    def __init__(self, parent):
-        super().__init__(parent)
+    def __init__(self):
+        super().__init__(
+            None,
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus,
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_MacAlwaysShowToolWindow, True)
         self.setObjectName("pill")
-        self.setFixedWidth(560)
+        self.setFixedWidth(540)
 
         self.vol_icon = QLabel()
         self.vol_icon.setPixmap(make_icon("volume").pixmap(16, 16))
         self.volume = QSlider(Qt.Horizontal)
         self.volume.setRange(0, 100)
         self.volume.setValue(100)
-        self.volume.setFixedWidth(84)
+        self.volume.setFixedWidth(80)
         self.volume.setFocusPolicy(Qt.NoFocus)
 
         self.btn_back = self._round("back", "Back 10 seconds")
         self.btn_fwd = self._round("forward", "Forward 10 seconds")
         self.btn_play = self._round("pause", "Play / pause")
+        self.btn_play.setFixedSize(40, 40)
         self.btn_play.setIconSize(self.btn_play.size() * 0.5)
         self.btn_open = self._round("folder", "Open another video")
 
@@ -226,8 +237,8 @@ class ControlPill(QFrame):
         bottom.addWidget(self.total)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 10, 16, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(18, 12, 18, 12)
+        layout.setSpacing(8)
         layout.addLayout(top)
         layout.addLayout(bottom)
         self.adjustSize()
@@ -243,9 +254,45 @@ class ControlPill(QFrame):
         btn.setCursor(Qt.PointingHandCursor)
         return btn
 
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, PILL_RADIUS, PILL_RADIUS)
+
+        # Body: lighter at the top, darker at the bottom, see-through throughout
+        body = QLinearGradient(0, 0, 0, rect.height())
+        body.setColorAt(0.0, QColor(255, 255, 255, 52))
+        body.setColorAt(0.5, QColor(30, 30, 36, 120))
+        body.setColorAt(1.0, QColor(12, 12, 16, 150))
+        p.fillPath(path, body)
+
+        # Glossy sheen across the top half, clipped to the rounded shape
+        p.save()
+        p.setClipPath(path)
+        sheen = QLinearGradient(0, 0, 0, rect.height() * 0.55)
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 70))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(QRectF(0, 0, rect.width(), rect.height() * 0.55), sheen)
+        p.restore()
+
+        # Faint rim, brighter at the top, so the edge reads as glass not a box
+        rim = QLinearGradient(0, 0, 0, rect.height())
+        rim.setColorAt(0.0, QColor(255, 255, 255, 90))
+        rim.setColorAt(1.0, QColor(255, 255, 255, 18))
+        pen = QPen()
+        pen.setBrush(rim)
+        pen.setWidthF(1.0)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+        p.end()
+
 
 class Player(QWidget):
-    """Full-window player: video inset 5%, LED ring at the window edge, auto-hiding bar."""
+    """Full-window player: video inset 5%, LED ring at the window edge, floating bar."""
 
     open_requested = Signal()
 
@@ -272,13 +319,11 @@ class Player(QWidget):
         self.player.durationChanged.connect(self.on_duration)
         self.player.playbackStateChanged.connect(self.on_state)
 
-        # Control bar, created after the video and raised so it always sits above it
-        self.pill = ControlPill(self)
+        # Floating control bar. Fades by animating the window's opacity.
+        self.pill = ControlPill()
+        self.pill.setWindowOpacity(0.0)
         self.pill.hide()
-        self.effect = QGraphicsOpacityEffect(self.pill)
-        self.effect.setOpacity(0.0)
-        self.pill.setGraphicsEffect(self.effect)
-        self.fade = QPropertyAnimation(self.effect, b"opacity", self)
+        self.fade = QPropertyAnimation(self.pill, b"windowOpacity", self)
         self.fade.setDuration(FADE_MS)
         self.fade.finished.connect(self._on_fade_finished)
 
@@ -301,7 +346,15 @@ class Player(QWidget):
         self.hide_timer.setInterval(CONTROLS_HIDE_MS)
         self.hide_timer.timeout.connect(self.hide_controls)
 
-        # Any mouse movement or key press in the app wakes the controls
+        # Mouse movement is checked on a timer. Event delivery is unreliable over the
+        # native video layer and in fullscreen, but the cursor position always updates.
+        self.last_cursor = QCursor.pos()
+        self.cursor_timer = QTimer(self)
+        self.cursor_timer.setInterval(CURSOR_POLL_MS)
+        self.cursor_timer.timeout.connect(self.check_cursor)
+        self.cursor_timer.start()
+
+        # Key presses anywhere in the app also wake the bar
         QApplication.instance().installEventFilter(self)
 
     # ---- playback ----
@@ -336,7 +389,7 @@ class Player(QWidget):
     def request_seek(self, ms):
         self.pending_seek = ms
         self._show_time(ms)
-        self.seek_timer.start()  # each new request restarts the countdown
+        self.seek_timer.start()
 
     def apply_seek(self):
         self.seek_timer.stop()
@@ -370,14 +423,24 @@ class Player(QWidget):
         self.pill.elapsed.setText(format_time(ms))
         self.pill.total.setText(format_time(self.player.duration()))
 
-    # ---- controls visibility: show on input, fade after 5 s of quiet ----
+    # ---- controls visibility: show on input, fade after 3 s of quiet ----
+    def check_cursor(self):
+        pos = QCursor.pos()
+        if pos == self.last_cursor:
+            return
+        self.last_cursor = pos
+        # Only wake the bar when the mouse is over this window (works in fullscreen too)
+        if self.isVisible() and self.window().frameGeometry().contains(pos):
+            self.show_controls()
+
     def show_controls(self):
-        self.hide_timer.start()  # every input restarts the 5-second countdown
+        self.hide_timer.start()  # every input restarts the countdown
         self._place_pill()
         if not self.controls_visible:
             self.controls_visible = True
+            if not self.pill.isVisible():
+                self.pill.setWindowOpacity(0.0)
             self.pill.show()
-            self.pill.raise_()
             self._animate_to(1.0)
 
     def hide_controls(self):
@@ -387,7 +450,7 @@ class Player(QWidget):
 
     def _animate_to(self, target):
         self.fade.stop()
-        self.fade.setStartValue(self.effect.opacity())
+        self.fade.setStartValue(self.pill.windowOpacity())
         self.fade.setEndValue(target)
         self.fade.start()
 
@@ -396,8 +459,11 @@ class Player(QWidget):
             self.pill.hide()
 
     def eventFilter(self, obj, event):
-        if event.type() in (QEvent.Type.MouseMove, QEvent.Type.KeyPress) and self.isVisible():
+        etype = event.type()
+        if etype == QEvent.Type.KeyPress and self.isVisible():
             self.show_controls()
+        elif etype == QEvent.Type.Move and obj is self.window() and self.pill.isVisible():
+            self._place_pill()  # keep the bar attached when the window moves
         return super().eventFilter(obj, event)
 
     # ---- LED colors ----
@@ -418,12 +484,13 @@ class Player(QWidget):
 
     # ---- layout and painting ----
     def _place_pill(self):
+        """Position the floating bar in screen coordinates: bottom center of the player."""
         self.pill.adjustSize()
         W, H = self.width(), self.height()
-        x = (W - self.pill.width()) // 2
-        y = H - self.pill.height() - int(H * 0.08)  # floats above the bottom, like IINA
+        origin = self.mapToGlobal(QPoint(0, 0))
+        x = origin.x() + (W - self.pill.width()) // 2
+        y = origin.y() + H - self.pill.height() - int(H * 0.08)
         self.pill.move(x, y)
-        self.pill.raise_()
 
     def resizeEvent(self, event):
         W, H = self.width(), self.height()
@@ -581,6 +648,10 @@ class AmbilightVideoApp(QWidget):
                 self.player.skip(SKIP_MS)
                 return
         super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        self.player.pill.close()  # the bar is its own window, so close it too
+        super().closeEvent(event)
 
 
 def main():
