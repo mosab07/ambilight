@@ -12,32 +12,51 @@ def _zone_averages(region, num_zones, axis):
     return colors
 
 
-def grab_top_edge_colors(sct, monitor, num_zones, edge_fraction=0.2, step=10):
-    """Return a list of (r, g, b) tuples, one per zone along the top edge."""
-    shot = np.array(sct.grab(monitor))[:, :, :3]  # mss gives BGRA, keep BGR
-    h = shot.shape[0]
-    top = shot[: max(1, int(h * edge_fraction)), ::step]
-    return _zone_averages(top, num_zones, axis=1)
+def _zone_highlights(region, num_zones, axis, percentile=90):
+    """Like _zone_averages, but uses a bright-pixel percentile so small highlights still show."""
+    if num_zones <= 0:
+        return []
+    colors = []
+    for zone in np.array_split(region, num_zones, axis=axis):
+        pixels = zone.reshape(-1, 3).astype(np.float32)
+        # Pick the pixels in the top part of the brightness range, then average those
+        brightness = pixels.sum(axis=1)
+        cutoff = np.percentile(brightness, percentile)
+        bright = pixels[brightness >= cutoff]
+        b, g, r = bright.mean(axis=0).astype(int)
+        colors.append((int(r), int(g), int(b)))
+    return colors
 
 
-def grab_led_colors(sct, monitor, counts, edge_fraction=0.1, step=10):
+def find_content_bounds(arr, threshold=12):
     """
-    Return one (r, g, b) per LED, going around the screen in a loop:
-    left side bottom-to-top, top left-to-right, right side top-to-bottom,
-    bottom right-to-left. counts = {"left": n, "top": n, "right": n, "bottom": n}.
+    Find the picture area inside letterbox or pillarbox black bars.
+    arr is an (h, w, 3) BGR array. Returns (top, bottom, left, right) indices.
     """
-    shot = np.array(sct.grab(monitor))[:, :, :3]  # mss gives BGRA, keep BGR
-    h, w = shot.shape[:2]
-    t = max(1, int(h * edge_fraction))  # thickness of top/bottom strips
-    s = max(1, int(w * edge_fraction))  # thickness of left/right strips
+    h, w = arr.shape[:2]
+    brightness = arr.max(axis=2)  # brightest channel per pixel
 
-    left = _zone_averages(shot[:, :s][::step, ::step], counts.get("left", 0), axis=0)
-    top = _zone_averages(shot[:t, :][::step, ::step], counts.get("top", 0), axis=1)
-    right = _zone_averages(shot[:, w - s:][::step, ::step], counts.get("right", 0), axis=0)
-    bottom = _zone_averages(shot[h - t:, :][::step, ::step], counts.get("bottom", 0), axis=1)
+    row_mean = brightness.mean(axis=1)
+    col_mean = brightness.mean(axis=0)
 
-    # Reverse the sides that the loop travels in the opposite direction
-    return left[::-1] + top + right + bottom[::-1]
+    rows = np.where(row_mean > threshold)[0]
+    cols = np.where(col_mean > threshold)[0]
+    if rows.size == 0 or cols.size == 0:
+        return 0, h, 0, w  # all dark: use the whole frame
+    return rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+
+
+def gamma_lift(colors, gamma=0.7, floor=12):
+    """Brighten dark colors so dim scenes still show on the strip."""
+    lifted = []
+    for r, g, b in colors:
+        out = []
+        for c in (r, g, b):
+            v = (c / 255) ** gamma * 255
+            v = max(v, floor) if c > 0 else 0  # keep pure black black
+            out.append(int(min(255, v)))
+        lifted.append(tuple(out))
+    return lifted
 
 
 def boost_saturation(colors, factor=1.5):

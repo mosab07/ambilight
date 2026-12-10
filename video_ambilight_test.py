@@ -15,14 +15,10 @@ from PySide6.QtWidgets import (
 )
 
 from colors import _zone_averages, boost_saturation, smooth
+from led_config import (
+    EDGE_FRACTION, LED_COUNTS, NUM_LEDS, SAMPLE_H, SAMPLE_INTERVAL, SAMPLE_W,
+)
 
-# Full loop around the window: left (bottom to top), top, right (top to bottom), bottom.
-# Match these to your physical strip. Keep the total at or below 255 for WARLS.
-LED_COUNTS = {"left": 24, "top": 48, "right": 24, "bottom": 48}
-NUM_LEDS = sum(LED_COUNTS.values())
-EDGE_FRACTION = 0.05      # ring thickness and video inset: 5% of each dimension
-SAMPLE_W, SAMPLE_H = 320, 180
-SAMPLE_INTERVAL = 0.05    # seconds between color updates (about 20 per second)
 SEEK_DEBOUNCE_MS = 120    # wait this long after the last skip before seeking
 CONTROLS_HIDE_MS = 5000   # controls fade out after 5 seconds with no input
 FADE_MS = 400
